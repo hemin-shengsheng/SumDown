@@ -110,6 +110,7 @@
 
 - 使用与命令：`README.md`  
 - 本沉淀总结：`docs/PROJECT_SUMMARY.md`  
+- 推送到 GitHub：`docs/GITHUB_PUSH.md`  
 - 后端环境示例：`backend/.env.example`  
 - 前端环境示例：`frontend/.env.example`
 
