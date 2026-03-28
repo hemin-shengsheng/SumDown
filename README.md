@@ -1,6 +1,7 @@
 # SumDown
 
-> **项目沉淀总结**（架构、功能清单、合规与扩展）：见 [docs/PROJECT_SUMMARY.md](docs/PROJECT_SUMMARY.md)。
+> **项目沉淀总结**（架构、功能清单、合规与扩展）：见 [docs/PROJECT_SUMMARY.md](docs/PROJECT_SUMMARY.md)。  
+> **推送到 GitHub**：见 [docs/GITHUB_PUSH.md](docs/GITHUB_PUSH.md)（本地已完成 `git init` 与首次提交）。
 
 轻量「链接解析 + 下载任务」站点：后端封装 [yt-dlp](https://github.com/yt-dlp/yt-dlp)，前端为 Vite + React + Tailwind。仅供学习与您有权访问的内容的个人备份；请遵守各平台服务条款与版权法。
 
