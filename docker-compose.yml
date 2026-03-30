@@ -8,6 +8,7 @@ services:
     environment:
       CORS_ORIGINS: "http://localhost:5173,http://127.0.0.1:5173"
       JOB_TTL_SECONDS: "1800"
+      DOWNLOAD_TEMP_ROOT: "/app/tmp"
     volumes:
       - sumdown_tmp:/app/tmp
 

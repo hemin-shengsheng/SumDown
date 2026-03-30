@@ -69,7 +69,7 @@ export type DownloadOptions = {
 export async function startDownload(
   url: string,
   options: DownloadOptions,
-): Promise<{ job_id: string }> {
+): Promise<{ job_id: string; ws_url?: string }> {
   const r = await fetch(apiUrl('/api/download/start'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -82,7 +82,7 @@ export async function startDownload(
   })
   const j = await r.json().catch(() => ({}))
   if (!r.ok) throw new Error(detailMessage((j as { detail?: unknown }).detail))
-  return j as { job_id: string }
+  return j as { job_id: string; ws_url?: string }
 }
 
 export async function getDownloadStatus(jobId: string) {
@@ -90,7 +90,7 @@ export async function getDownloadStatus(jobId: string) {
   const j = await r.json().catch(() => ({}))
   if (!r.ok) throw new Error(detailMessage((j as { detail?: unknown }).detail))
   return j as {
-    data: { status: string; filename?: string | null; error?: string | null }
+    data: { status: string; filename?: string | null; error?: string | null; progress?: unknown }
   }
 }
 

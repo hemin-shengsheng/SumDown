@@ -23,11 +23,17 @@ class JobStore:
             "error": None,
             "filename": None,
             "created": time.time(),
+            "finished_at": None,
+            "progress": None,
         }
         return jid
 
     def update(self, jid: str, **kwargs: Any) -> None:
         if jid in self._jobs:
+            if "status" in kwargs and kwargs["status"] in ("done", "error"):
+                # Mark finished_at when the task transitions to terminal states.
+                # (Keep existing finished_at if caller explicitly set it.)
+                kwargs.setdefault("finished_at", time.time())
             self._jobs[jid].update(kwargs)
 
     def get(self, jid: str) -> dict[str, Any] | None:
@@ -37,10 +43,17 @@ class JobStore:
         async with self._lock:
             now = time.time()
             ttl = settings.job_ttl_seconds
+            done_retention = settings.done_file_retention_seconds
             to_delete: list[str] = []
             for jid, data in self._jobs.items():
-                if now - float(data["created"]) > ttl:
-                    to_delete.append(jid)
+                status = data.get("status")
+                if status in ("done", "error"):
+                    finished_at = data.get("finished_at") or data.get("created")
+                    if finished_at is not None and now - float(finished_at) > done_retention:
+                        to_delete.append(jid)
+                else:
+                    if now - float(data["created"]) > ttl:
+                        to_delete.append(jid)
             for jid in to_delete:
                 data = self._jobs.pop(jid, None)
                 if data and data.get("path"):

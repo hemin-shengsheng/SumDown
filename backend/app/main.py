@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
+import time
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+logger = logging.getLogger(__name__)
+
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from yt_dlp.utils import DownloadError, ExtractorError
@@ -15,12 +20,56 @@ from .config import settings
 from .jobs import job_store
 from .rate_limit import SlidingWindowLimiter
 from .schemas import CheckoutPlaceholderBody, DownloadStartRequest, ResolveBatchRequest, ResolveRequest
+from .douyin_service import download_douyin_to_path, is_douyin_url, resolve_douyin_metadata
 from .security import URLNotAllowedError, validate_public_http_url
 from .ytdlp_service import download_to_path, extract_metadata, get_capabilities
 
 _executor = ThreadPoolExecutor(max_workers=2)
 _resolve_limiter = SlidingWindowLimiter(settings.rate_limit_resolve_per_minute)
 _download_limiter = SlidingWindowLimiter(settings.rate_limit_download_start_per_minute)
+
+_main_loop: asyncio.AbstractEventLoop | None = None
+
+
+class DownloadWebSocketManager:
+    def __init__(self) -> None:
+        self._conns: dict[str, set[WebSocket]] = defaultdict(set)
+        self._lock = asyncio.Lock()
+
+    async def connect(self, job_id: str, websocket: WebSocket) -> None:
+        await websocket.accept()
+        async with self._lock:
+            self._conns[job_id].add(websocket)
+
+    async def disconnect(self, job_id: str, websocket: WebSocket) -> None:
+        async with self._lock:
+            if job_id in self._conns:
+                self._conns[job_id].discard(websocket)
+                if not self._conns[job_id]:
+                    self._conns.pop(job_id, None)
+
+    async def send_json(self, job_id: str, payload: dict[str, Any]) -> None:
+        async with self._lock:
+            targets = list(self._conns.get(job_id, set()))
+
+        for ws in targets:
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                await self.disconnect(job_id, ws)
+
+
+_ws_manager = DownloadWebSocketManager()
+
+
+def _ws_notify(job_id: str, payload: dict[str, Any]) -> None:
+    """Thread-safe push from download worker thread."""
+    if _main_loop is None:
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(_ws_manager.send_json(job_id, payload), _main_loop)
+    except Exception:
+        return
 
 
 def _allowed_hosts() -> frozenset[str] | None:
@@ -62,6 +111,11 @@ def _friendly_ytdlp_error(exc: BaseException) -> str:
             "请在后端目录执行 pip install -r requirements.txt（已包含 imageio-ffmpeg 内置二进制），"
             "或自行安装 ffmpeg 并加入 PATH / 设置 FFMPEG_LOCATION。"
         )
+    if "premium" in msg or "会员" in str(exc) or ("cookies" in msg and "browser" in msg):
+        return (
+            "该清晰度或资源可能需要大会员/登录态。请在工具页选择「最佳可用」或更低画质重试；"
+            "若仍失败，需在服务端为 yt-dlp 配置浏览器 Cookie（参见 yt-dlp 文档）。"
+        )
     return "无法解析或下载该链接，请检查地址是否正确或平台是否受支持。"
 
 
@@ -73,6 +127,8 @@ async def _cleanup_loop() -> None:
 
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _main_loop
+    _main_loop = asyncio.get_running_loop()
     task = asyncio.create_task(_cleanup_loop())
     yield
     task.cancel()
@@ -110,8 +166,11 @@ async def api_resolve(body: ResolveRequest, request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=429, detail="解析次数过多，请一分钟后再试。")
     url = _guard_url(body.url)
     try:
-        loop = asyncio.get_event_loop()
-        data = await loop.run_in_executor(_executor, lambda: extract_metadata(url))
+        loop = asyncio.get_running_loop()
+        if is_douyin_url(url):
+            data = await loop.run_in_executor(_executor, lambda: resolve_douyin_metadata(url))
+        else:
+            data = await loop.run_in_executor(_executor, lambda: extract_metadata(url))
     except (DownloadError, ExtractorError) as e:
         raise HTTPException(status_code=422, detail=_friendly_ytdlp_error(e)) from e
     except Exception as e:
@@ -133,8 +192,11 @@ async def api_resolve_batch(body: ResolveBatchRequest, request: Request) -> dict
             results.append({"url": url_raw, "ok": False, "error": str(e)})
             continue
         try:
-            loop = asyncio.get_event_loop()
-            data = await loop.run_in_executor(_executor, lambda u=url: extract_metadata(u))
+            loop = asyncio.get_running_loop()
+            if is_douyin_url(url):
+                data = await loop.run_in_executor(_executor, lambda u=url: resolve_douyin_metadata(u))
+            else:
+                data = await loop.run_in_executor(_executor, lambda u=url: extract_metadata(u))
             results.append({"url": url_raw, "ok": True, "data": data})
         except (DownloadError, ExtractorError) as e:
             results.append({"url": url_raw, "ok": False, "error": _friendly_ytdlp_error(e)})
@@ -164,26 +226,89 @@ def _download_worker(
 ) -> None:
     try:
         job_store.update(job_id, status="running")
-        result = download_to_path(
-            url,
-            settings.temp_dir,
-            job_id,
-            format_id=format_id,
-            media_mode=media_mode,
-            quality=quality or "best",
-        )
+
+        def yt_progress_hook(d: dict[str, Any]) -> None:
+            # Throttle WS/progress updates to reduce UI/log churn.
+            status = d.get("status")
+            if status not in ("downloading", "finished"):
+                return
+            now = time.monotonic()
+            if status == "downloading" and (now - yt_progress_hook.last_sent) < 0.5:
+                return
+            yt_progress_hook.last_sent = now
+
+            downloaded = d.get("downloaded_bytes")
+            total = d.get("total_bytes")
+            percent = None
+            if isinstance(downloaded, (int, float)) and isinstance(total, (int, float)) and total and total > 0:
+                try:
+                    percent = float(downloaded) * 100.0 / float(total)
+                except Exception:
+                    percent = None
+
+            progress: dict[str, Any] = {
+                "status": status,
+                "percent": percent,
+                "downloaded_bytes": downloaded,
+                "total_bytes": total,
+            }
+            if d.get("speed") is not None:
+                progress["speed"] = d.get("speed")
+            if d.get("eta") is not None:
+                progress["eta"] = d.get("eta")
+
+            # Keep progress in job_store for snapshot/polling fallback.
+            job_store.update(job_id, progress=progress)
+            _ws_notify(job_id, {"type": "progress", "task_id": job_id, "progress": progress})
+
+        yt_progress_hook.last_sent = 0.0  # type: ignore[attr-defined]
+
+        if is_douyin_url(url):
+            result = download_douyin_to_path(
+                url,
+                settings.temp_dir,
+                job_id,
+                media_mode=media_mode,
+                quality=quality,
+            )
+        else:
+            result = download_to_path(
+                url,
+                settings.temp_dir,
+                job_id,
+                format_id=format_id,
+                media_mode=media_mode,
+                quality=quality or "best",
+                progress_callback=yt_progress_hook,
+            )
         job_store.update(
             job_id,
             status="done",
             path=result.path,
             filename=result.display_filename,
         )
+        _ws_notify(
+            job_id,
+            {
+                "type": "done",
+                "task_id": job_id,
+                "status": "done",
+                "filename": result.display_filename,
+                "download_path": f"/api/download/file/{job_id}",
+            },
+        )
     except (DownloadError, ExtractorError) as e:
+        logger.warning("Download job %s failed (%s): %s", job_id, type(e).__name__, e)
         _cleanup_job_files(job_id)
-        job_store.update(job_id, status="error", error=_friendly_ytdlp_error(e))
+        msg = _friendly_ytdlp_error(e)
+        job_store.update(job_id, status="error", error=msg)
+        _ws_notify(job_id, {"type": "error", "task_id": job_id, "status": "error", "error": msg})
     except Exception as e:
+        logger.exception("Download job %s unexpected error", job_id)
         _cleanup_job_files(job_id)
-        job_store.update(job_id, status="error", error=_friendly_ytdlp_error(e))
+        msg = _friendly_ytdlp_error(e)
+        job_store.update(job_id, status="error", error=msg)
+        _ws_notify(job_id, {"type": "error", "task_id": job_id, "status": "error", "error": msg})
 
 
 async def _download_task(
@@ -193,7 +318,7 @@ async def _download_task(
     media_mode: str,
     quality: str | None,
 ) -> None:
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     await loop.run_in_executor(
         _executor,
         _download_worker,
@@ -225,7 +350,9 @@ async def api_download_start(
         body.media_mode,
         body.quality,
     )
-    return {"ok": True, "job_id": job_id}
+    ws_scheme = "wss" if request.url.scheme == "https" else "ws"
+    ws_url = f"{ws_scheme}://{request.url.netloc}/ws/download/{job_id}"
+    return {"ok": True, "job_id": job_id, "ws_url": ws_url}
 
 
 @app.get("/api/download/status/{job_id}")
@@ -237,8 +364,35 @@ async def api_download_status(job_id: str) -> dict[str, Any]:
         "status": row["status"],
         "filename": row.get("filename"),
         "error": row.get("error"),
+        "progress": row.get("progress"),
     }
     return {"ok": True, "data": out}
+
+
+@app.websocket("/ws/download/{job_id}")
+async def ws_download(job_id: str, websocket: WebSocket) -> None:
+    await _ws_manager.connect(job_id, websocket)
+
+    row = job_store.get(job_id) or {}
+    payload: dict[str, Any] = {
+        "type": "snapshot",
+        "task_id": job_id,
+        "status": row.get("status"),
+        "filename": row.get("filename"),
+        "error": row.get("error"),
+        "progress": row.get("progress"),
+    }
+    if row.get("status") == "done":
+        payload["download_path"] = f"/api/download/file/{job_id}"
+    await websocket.send_json(payload)
+
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        await _ws_manager.disconnect(job_id, websocket)
+    except Exception:
+        await _ws_manager.disconnect(job_id, websocket)
 
 
 @app.get("/api/download/file/{job_id}")

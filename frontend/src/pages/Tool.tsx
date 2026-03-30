@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { AlertCircle, Download, Loader2, ListOrdered, Server } from 'lucide-react'
 import {
@@ -19,7 +19,31 @@ function formatDuration(sec: number | undefined) {
   return `${m}:${s.toString().padStart(2, '0')}`
 }
 
+function formatBytes(bytes: number | undefined | null) {
+  if (bytes == null || Number.isNaN(bytes)) return '—'
+  const abs = Math.abs(bytes)
+  if (abs < 1024) return `${abs.toFixed(0)} B`
+  const units = ['KB', 'MB', 'GB', 'TB']
+  let i = -1
+  let v = abs
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024
+    i += 1
+  }
+  return `${v.toFixed(1)} ${units[i]}`
+}
+
+function formatEtaSeconds(sec: number | undefined | null) {
+  if (sec == null || Number.isNaN(sec)) return '—'
+  const s = Math.max(0, Math.floor(sec))
+  const m = Math.floor(s / 60)
+  const r = s % 60
+  if (m > 0) return `${m}m ${r}s`
+  return `${r}s`
+}
+
 export function Tool() {
+  const RESOLVED_STORAGE_KEY = 'sumdown:resolved:v1'
   const [mode, setMode] = useState<'single' | 'batch'>('single')
   const [url, setUrl] = useState('')
   const [batchText, setBatchText] = useState('')
@@ -34,8 +58,44 @@ export function Tool() {
   const [jobId, setJobId] = useState<string | null>(null)
   const [jobStatus, setJobStatus] = useState<string | null>(null)
   const [jobError, setJobError] = useState<string | null>(null)
+  const [wsUrl, setWsUrl] = useState<string | null>(null)
+  const [wsConnected, setWsConnected] = useState(false)
+  const [jobProgress, setJobProgress] = useState<{
+    percent?: number | null
+    speed?: number | null
+    eta?: number | null
+    downloaded_bytes?: number | null
+    total_bytes?: number | null
+  } | null>(null)
   const [caps, setCaps] = useState<CapabilitiesResponse | null>(null)
   const [capsError, setCapsError] = useState<string | null>(null)
+
+  const jobStatusRef = useRef<string | null>(null)
+  useEffect(() => {
+    jobStatusRef.current = jobStatus
+  }, [jobStatus])
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(RESOLVED_STORAGE_KEY)
+      if (!raw) return
+      const saved = JSON.parse(raw) as {
+        url?: string
+        data?: ResolveData
+        mediaMode?: 'merge' | 'video_only' | 'audio_only'
+        qualityId?: string
+      }
+      if (saved?.url && saved?.data) {
+        setMode('single')
+        setUrl(saved.url)
+        setData(saved.data)
+        setMediaMode(saved.mediaMode ?? 'merge')
+        setQualityId(saved.qualityId ?? 'best')
+      }
+    } catch {
+      // Ignore storage errors (private mode, etc.)
+    }
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -76,6 +136,19 @@ export function Tool() {
       if (mode === 'single') {
         const res = await postResolve(url.trim())
         setData(res.data)
+        try {
+          localStorage.setItem(
+            RESOLVED_STORAGE_KEY,
+            JSON.stringify({
+              url: url.trim(),
+              data: res.data,
+              mediaMode: 'merge',
+              qualityId: 'best',
+            }),
+          )
+        } catch {
+          // Ignore localStorage issues
+        }
         setMediaMode('merge')
         setQualityId('best')
       } else {
@@ -109,6 +182,7 @@ export function Tool() {
       const s = await getDownloadStatus(id)
       setJobStatus(s.data.status)
       setJobError(s.data.error ?? null)
+      setJobProgress((s.data as any).progress ?? null)
       if (s.data.status === 'error') {
         return false
       }
@@ -124,19 +198,104 @@ export function Tool() {
 
   useEffect(() => {
     if (!jobId) return
+    if (wsConnected) return
     let cancelled = false
     const tick = async () => {
       const cont = await pollJob(jobId)
-      if (!cont && !cancelled) return
-      if (cont && !cancelled) {
-        setTimeout(tick, 1000)
+      if (!cont || cancelled) return
+      if (!wsConnected) {
+        setTimeout(tick, 2000)
       }
     }
     tick()
     return () => {
       cancelled = true
     }
-  }, [jobId, pollJob])
+  }, [jobId, pollJob, wsConnected])
+
+  useEffect(() => {
+    if (!jobId) return
+    if (!wsUrl) return
+
+    let cancelled = false
+    let reconnectAttempt = 0
+    let reconnectTimer: number | null = null
+    let ws: WebSocket | null = null
+
+    const connect = () => {
+      if (cancelled) return
+      ws = new WebSocket(wsUrl)
+
+      ws.onopen = () => {
+        if (cancelled) return
+        setWsConnected(true)
+        reconnectAttempt = 0
+      }
+
+      ws.onmessage = (ev) => {
+        if (cancelled) return
+        let msg: any
+        try {
+          msg = JSON.parse(ev.data)
+        } catch {
+          return
+        }
+
+        if (!msg?.type) return
+        if (msg.type === 'snapshot') {
+          if (msg.status) setJobStatus(msg.status)
+          setJobError(msg.error ?? null)
+          setJobProgress(msg.progress ?? null)
+        }
+        if (msg.type === 'progress') {
+          const p = msg.progress ?? null
+          setJobProgress(p)
+          // Ensure status becomes running once progress starts.
+          setJobStatus((prev) => (prev === null || prev === 'pending' ? 'running' : prev))
+        }
+        if (msg.type === 'done') {
+          setJobStatus('done')
+          setJobError(null)
+          setJobProgress(null)
+        }
+        if (msg.type === 'error') {
+          setJobStatus('error')
+          setJobError(msg.error ?? '下载失败')
+          setJobProgress(null)
+        }
+      }
+
+      ws.onerror = () => {
+        // Browser will also trigger onclose; keep this as a noop.
+      }
+
+      ws.onclose = () => {
+        if (cancelled) return
+        setWsConnected(false)
+        const terminal = jobStatusRef.current === 'done' || jobStatusRef.current === 'error'
+        if (terminal) return
+        reconnectAttempt += 1
+        const baseDelay = 500
+        const maxDelay = 30000
+        const exp = Math.min(maxDelay, baseDelay * Math.pow(2, reconnectAttempt))
+        const jitter = exp * (0.5 + Math.random() * 0.5)
+        reconnectTimer = window.setTimeout(connect, jitter)
+      }
+    }
+
+    connect()
+
+    return () => {
+      cancelled = true
+      setWsConnected(false)
+      if (reconnectTimer) window.clearTimeout(reconnectTimer)
+      try {
+        ws?.close()
+      } catch {
+        // ignore
+      }
+    }
+  }, [jobId, wsUrl])
 
   const onStartDownload = async () => {
     if (!url.trim() && mode === 'single') {
@@ -146,6 +305,9 @@ export function Tool() {
     setError(null)
     setJobError(null)
     setJobStatus('pending')
+    setWsUrl(null)
+    setWsConnected(false)
+    setJobProgress(null)
     setLoading(true)
     try {
       const res = await startDownload(url.trim(), {
@@ -153,6 +315,7 @@ export function Tool() {
         quality: mediaMode === 'audio_only' ? 'best' : qualityId,
       })
       setJobId(res.job_id)
+      setWsUrl(res.ws_url ?? null)
       setJobStatus('running')
     } catch (e) {
       setJobStatus(null)
@@ -402,7 +565,39 @@ export function Tool() {
                   任务状态：<strong className="text-ink">{jobStatus}</strong>
                 </span>
               ) : null}
+              {jobProgress && (jobProgress.percent != null || jobProgress.speed != null || jobProgress.eta != null) ? (
+                <span className="text-sm text-inkmuted">
+                  进度：{" "}
+                  <strong className="text-ink">
+                    {jobProgress.percent != null ? `${jobProgress.percent.toFixed(1)}%` : '—'}
+                  </strong>
+                  {" · "}
+                  速度：{formatBytes(jobProgress.speed)}
+                  {" · "}
+                  ETA：{formatEtaSeconds(jobProgress.eta)}
+                </span>
+              ) : null}
             </div>
+
+            {jobStatus && jobStatus !== 'done' && jobStatus !== 'error' ? (
+              <div className="mt-3">
+                <div className="h-2 w-full overflow-hidden rounded-full bg-white/20">
+                  <div
+                    className={
+                      jobProgress?.percent != null
+                        ? 'h-full bg-cta transition-all duration-300'
+                        : 'h-full bg-cta animate-pulse'
+                    }
+                    style={{
+                      width:
+                        jobProgress?.percent != null
+                          ? `${Math.min(100, Math.max(0, jobProgress.percent))}%`
+                          : '50%',
+                    }}
+                  />
+                </div>
+              </div>
+            ) : null}
 
             {jobError ? (
               <div

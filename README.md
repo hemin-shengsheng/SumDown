@@ -29,6 +29,8 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
+**说明**：开发模式下默认把下载缓存写到系统临时目录下的 `sumdown-jobs`，避免写入 `backend/tmp` 时触发热重载、中断合并下载。若必须写到项目内目录，可在 `backend/.env` 设置 `DOWNLOAD_TEMP_ROOT`，此时建议使用 `uvicorn` **不加** `--reload`，或对 tmp 目录配置 `--reload-exclude`。
+
 ### 前端
 
 ```powershell
@@ -55,6 +57,7 @@ API：http://localhost:8000 ，健康检查：GET `/health`；下载依赖自检
 | `ALLOWED_URL_HOSTS` | 非空时仅允许这些主机名（逗号分隔），用于收紧可解析域名 |
 | `RATE_LIMIT_RESOLVE_PER_MINUTE` | 每 IP 每分钟解析次数上限（需在代码中扩展 Settings 后使用；当前默认值见 `config.py`） |
 | `STRIPE_WEBHOOK_SECRET` | 非空时结账占位接口返回 200（仍为占位，未实现真实扣款） |
+| `DOWNLOAD_TEMP_ROOT` | 可选。下载任务输出目录；不设置则使用 `%TEMP%\sumdown-jobs`（Linux 为 `gettempdir()/sumdown-jobs`），避免 `reload` 打断下载 |
 | `FFMPEG_LOCATION` | 可选。填 **bin 目录** 或 **ffmpeg.exe 完整路径**。未设置时依次尝试：PATH → **WinGet 的 `Gyan.FFmpeg*` 包目录**（自动搜索）→ `imageio-ffmpeg` |
 | `YTDLP_SOCKET_TIMEOUT` | 单次网络超时秒数，默认 90 |
 | `YTDLP_RETRIES` / `YTDLP_FRAGMENT_RETRIES` / `YTDLP_FILE_ACCESS_RETRIES` | 下载与分片重试次数，提高弱网稳定性 |

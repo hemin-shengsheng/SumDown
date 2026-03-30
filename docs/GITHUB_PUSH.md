@@ -16,7 +16,7 @@
 
 ```powershell
 cd d:\myaiproject\SumDown
-git remote add origin https://github.com/你的用户名/SumDown.git
+git remote add origin https://github.com/hemin-shengsheng/SumDown.git
 git push -u origin main
 ```
 
@@ -32,8 +32,8 @@ git push -u origin main
 若希望提交记录显示你的真实邮箱，在**本仓库**内执行：
 
 ```powershell
-git config user.email "you@example.com"
-git config user.name "Your Name"
+git config user.email "3301469182@qq.com"
+git config user.name "沈笙"
 ```
 
 仅影响后续新提交；若要改写已提交的作者，需使用 `git commit --amend` / `rebase`（可选）。

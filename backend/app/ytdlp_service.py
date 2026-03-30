@@ -368,6 +368,7 @@ def download_to_path(
     media_mode: str = "merge",
     quality: str | None = "best",
     ydl_factory: Callable[[dict[str, Any]], Any] | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> DownloadResult:
     out_dir.mkdir(parents=True, exist_ok=True)
     outtmpl = str(out_dir / f"{basename}.%(ext)s")
@@ -411,6 +412,9 @@ def download_to_path(
     }
     if do_merge_mp4:
         opts_dl["merge_output_format"] = "mp4"
+    if progress_callback is not None:
+        # yt-dlp will call this hook with a dict containing status/progress fields.
+        opts_dl["progress_hooks"] = [progress_callback]
 
     try:
         with factory(opts_dl) as ydl:
