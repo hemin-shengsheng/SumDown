@@ -29,6 +29,9 @@ export function Layout() {
             <NavLink to="/tool" className={navCls}>
               工具
             </NavLink>
+            <NavLink to="/tool/summarize" className={navCls}>
+              AI总结
+            </NavLink>
             <NavLink to="/pricing" className={navCls}>
               <span className="inline-flex items-center gap-1">
                 <Sparkles className="h-3.5 w-3.5" aria-hidden />

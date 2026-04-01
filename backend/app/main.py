@@ -23,6 +23,7 @@ from .schemas import CheckoutPlaceholderBody, DownloadStartRequest, ResolveBatch
 from .douyin_service import download_douyin_to_path, is_douyin_url, resolve_douyin_metadata
 from .security import URLNotAllowedError, validate_public_http_url
 from .ytdlp_service import download_to_path, extract_metadata, get_capabilities
+from .summarize_routes import attach_summarize_routes
 
 _executor = ThreadPoolExecutor(max_workers=2)
 _resolve_limiter = SlidingWindowLimiter(settings.rate_limit_resolve_per_minute)
@@ -145,6 +146,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+attach_summarize_routes(app)
 
 
 @app.get("/health")
